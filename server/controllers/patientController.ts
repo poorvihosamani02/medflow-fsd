@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import type { Response } from 'express';
 import { DepartmentModel, DoctorModel, PatientModel } from '../models/index.ts';
-import { getRequestActor, type AuthenticatedRequest } from '../middleware/auth.ts';
+import {
+  canPhysicianAccessPatient,
+  getRequestActor,
+  getStateScopeFromRequest,
+  type AuthenticatedRequest,
+} from '../middleware/auth.ts';
 import {
   appendAuditEntry,
   extractSeatLabel,
@@ -33,7 +38,37 @@ const RETURNING_PATIENT_MESSAGE = 'Already registered, only adding to the queue'
 
 export async function listPatients(req: AuthenticatedRequest, res: Response): Promise<void> {
   const { hospitalId } = getRequestActor(req);
-  const rawPatients = await PatientModel.find({ hospitalId })
+  const requestedDept = req.query.departmentCode
+    ? String(req.query.departmentCode).toUpperCase()
+    : 'ALL';
+
+  if (
+    req.auth?.role === 'PHYSICIAN' &&
+    requestedDept !== 'ALL' &&
+    req.auth.departmentCode &&
+    requestedDept !== req.auth.departmentCode
+  ) {
+    res.status(403).json({
+      error: `Access denied: you are only authorized for department ${req.auth.departmentCode}.`,
+    });
+    return;
+  }
+
+  const dbFilter: Record<string, unknown> = { hospitalId };
+  if (req.auth?.role === 'PHYSICIAN') {
+    const orClauses: Array<Record<string, unknown>> = [];
+    if (req.auth.departmentCode) {
+      orClauses.push({ departmentCode: req.auth.departmentCode });
+    }
+    if (req.auth.doctorId) {
+      orClauses.push({ assignedDoctorId: req.auth.doctorId });
+    }
+    if (orClauses.length > 0) {
+      dbFilter.$or = orClauses;
+    }
+  }
+
+  const rawPatients = await PatientModel.find(dbFilter)
     .sort({ createdAt: -1 })
     .select({ _id: 0, hospitalId: 0 })
     .lean();
@@ -41,7 +76,7 @@ export async function listPatients(req: AuthenticatedRequest, res: Response): Pr
   const patients = rawPatients as unknown as PatientRecord[];
   const filtered = filterQueuePatients(patients, {
     queueType: (req.query.queueType as QueueType | 'ALL' | undefined) ?? 'ALL',
-    departmentCode: req.query.departmentCode ? String(req.query.departmentCode).toUpperCase() : 'ALL',
+    departmentCode: requestedDept,
     doctorId: req.query.doctorId ? String(req.query.doctorId) : 'ALL',
     acuity: (req.query.acuity as AcuityLevel | 'ALL' | undefined) ?? 'ALL',
     search: req.query.search ? String(req.query.search) : '',
@@ -67,6 +102,14 @@ export async function getPatientById(req: AuthenticatedRequest, res: Response): 
     res.status(404).json({ error: 'Patient record not found.' });
     return;
   }
+
+  if (req.auth && !canPhysicianAccessPatient(req.auth, patient)) {
+    res.status(403).json({
+      error: `Access denied: you are not authorized to access ${patient.departmentCode} patient records.`,
+    });
+    return;
+  }
+
   res.json({ patient });
 }
 
@@ -202,7 +245,7 @@ export async function createPatient(req: AuthenticatedRequest, res: Response): P
     record.queueType,
   );
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.status(201).json({
     patient: record,
     waitlisted: shouldWaitlist,
@@ -224,6 +267,12 @@ export async function completePatient(req: AuthenticatedRequest, res: Response):
   }
 
   const existing = existingDoc as unknown as PatientRecord;
+  if (req.auth && !canPhysicianAccessPatient(req.auth, existing)) {
+    res.status(403).json({
+      error: `Access denied: you are not authorized to modify ${existing.departmentCode} patient records.`,
+    });
+    return;
+  }
   const wasSeated = isSeatedStatus(existing.status);
   const now = new Date().toISOString();
   const body = req.body ?? {};
@@ -275,7 +324,7 @@ export async function completePatient(req: AuthenticatedRequest, res: Response):
       )
     : { promotedPatient: null, promotionEvent: null };
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.json({
     patient: updated,
     promotedPatient: promo.promotedPatient,
@@ -296,6 +345,12 @@ export async function updatePatient(req: AuthenticatedRequest, res: Response): P
   }
 
   const existing = existingDoc as unknown as PatientRecord;
+  if (req.auth && !canPhysicianAccessPatient(req.auth, existing)) {
+    res.status(403).json({
+      error: `Access denied: you are not authorized to modify ${existing.departmentCode} patient records.`,
+    });
+    return;
+  }
   const wasSeated = isSeatedStatus(existing.status);
   const body = req.body ?? {};
   const now = new Date().toISOString();
@@ -397,7 +452,7 @@ export async function updatePatient(req: AuthenticatedRequest, res: Response): P
         )
       : { promotedPatient: null, promotionEvent: null };
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.json({
     patient: updated,
     promotedPatient: promo.promotedPatient,
@@ -421,6 +476,12 @@ export async function convertPatientQueue(
   }
 
   const existing = existingDoc as unknown as PatientRecord;
+  if (req.auth && !canPhysicianAccessPatient(req.auth, existing)) {
+    res.status(403).json({
+      error: `Access denied: you are not authorized to modify ${existing.departmentCode} patient records.`,
+    });
+    return;
+  }
   const wasSeated = isSeatedStatus(existing.status);
   const oldQueueType = existing.queueType;
   const targetType = req.body?.targetType as QueueType;
@@ -525,7 +586,7 @@ export async function convertPatientQueue(
         )
       : { promotedPatient: null, promotionEvent: null };
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.json({
     patient: converted,
     waitlisted: waitlistTarget,
@@ -547,6 +608,12 @@ export async function transferPatient(req: AuthenticatedRequest, res: Response):
   }
 
   const existing = existingDoc as unknown as PatientRecord;
+  if (req.auth && !canPhysicianAccessPatient(req.auth, existing)) {
+    res.status(403).json({
+      error: `Access denied: you are not authorized to modify ${existing.departmentCode} patient records.`,
+    });
+    return;
+  }
   const wasSeated = isSeatedStatus(existing.status);
   const oldDeptCode = existing.departmentCode;
   const targetDeptCode = String(
@@ -638,7 +705,7 @@ export async function transferPatient(req: AuthenticatedRequest, res: Response):
         )
       : { promotedPatient: null, promotionEvent: null };
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.json({
     patient: updated,
     waitlisted: waitlistTarget,
@@ -684,7 +751,7 @@ export async function deletePatient(req: AuthenticatedRequest, res: Response): P
       )
     : { promotedPatient: null, promotionEvent: null };
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.json({
     deleted: true,
     id: existing.id,

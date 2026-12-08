@@ -1,7 +1,6 @@
 import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
-import bcrypt from 'bcryptjs';
 import mongoose from 'mongoose';
 import { connectDatabase, disconnectDatabase } from '../config/db.ts';
 import { getConfig } from '../config/env.ts';
@@ -13,7 +12,10 @@ import {
   PatientModel,
   PromotionEventModel,
   ResourceModel,
+  RevokedTokenModel,
+  UserModel,
 } from '../models/index.ts';
+import { hashPasswordSafe, seedUsersForTenantInDb } from '../services/userSeedService.ts';
 import { createSeedTenants } from '../../src/data/seedData.ts';
 import type { HospitalTenant } from '../../src/types/medflow.ts';
 
@@ -54,6 +56,8 @@ async function ensureIndexes(): Promise<void> {
     ResourceModel.syncIndexes(),
     AuditLogModel.syncIndexes(),
     PromotionEventModel.syncIndexes(),
+    UserModel.syncIndexes(),
+    RevokedTokenModel.syncIndexes(),
   ]);
 }
 
@@ -63,8 +67,8 @@ async function migrateTenant(
 ): Promise<MigrationReport> {
   const hospitalId = tenant.id.trim().toUpperCase();
   const [staffPasscodeHash, adminPasscodeHash] = await Promise.all([
-    bcrypt.hash(tenant.staffPasscode || 'staff123', 10),
-    bcrypt.hash(tenant.adminPasscode || 'admin123', 10),
+    hashPasswordSafe(tenant.staffPasscode || 'staff123'),
+    hashPasswordSafe(tenant.adminPasscode || 'admin123'),
   ]);
 
   const opKey = forceOverwrite ? '$set' : '$setOnInsert';
@@ -201,6 +205,9 @@ async function migrateTenant(
         { ordered: false },
       )
     : null;
+
+  // 8. Seed Staff/Physician/Admin User accounts (idempotent, never overwrites existing passwords)
+  await seedUsersForTenantInDb(tenant, forceOverwrite);
 
   // Verify every source record ID exists in MongoDB and nested data is intact
   const [

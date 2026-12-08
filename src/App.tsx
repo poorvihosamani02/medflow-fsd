@@ -17,6 +17,7 @@ import {
   fetchHospitalState,
   loadSampleBatch,
   loginTerminal,
+  logoutTerminal,
   requestAiOptimizeQueue,
   requestAiTriage,
   resetDemoData,
@@ -98,9 +99,17 @@ export default function App() {
           ? 'ADMIN'
           : 'RECEPTIONIST';
 
+    const demoEmail =
+      role === 'ADMIN'
+        ? 'admin@stjude.medflow.org'
+        : role === 'PHYSICIAN'
+          ? 'elena.chen@stjude.medflow.org'
+          : 'reception@stjude.medflow.org';
+
     loginTerminal({
       hospitalId: 'HOSP-701',
-      passcode: role === 'ADMIN' ? 'admin123' : 'staff123',
+      email: demoEmail,
+      password: role === 'ADMIN' ? 'admin123' : 'staff123',
       role,
       doctorId: role === 'PHYSICIAN' ? 'doc-chen' : undefined,
       doctorName: role === 'PHYSICIAN' ? 'Dr. Elena Chen' : undefined,
@@ -144,6 +153,12 @@ export default function App() {
   };
 
   const handleSignOut = () => {
+    const activeSession = session;
+    if (activeSession?.token) {
+      void logoutTerminal(activeSession).catch(() => {
+        // Ignore network errors while clearing local session
+      });
+    }
     sessionStorage.removeItem(SESSION_KEY);
     setSession(null);
     setState(null);

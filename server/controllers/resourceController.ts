@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { Response } from 'express';
 import { ResourceModel } from '../models/index.ts';
-import { getRequestActor, type AuthenticatedRequest } from '../middleware/auth.ts';
+import { getRequestActor, getStateScopeFromRequest, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { appendAuditEntry, getPublicHospitalState } from '../services/hospitalStateService.ts';
 import type { HospitalResource } from '../../src/types/medflow.ts';
 
@@ -47,7 +47,7 @@ export async function createResource(req: AuthenticatedRequest, res: Response): 
     `${resource.inUse}/${resource.total} in use · ${resource.location}`,
   );
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.status(201).json({ resource, state });
 }
 
@@ -84,7 +84,7 @@ export async function updateResource(req: AuthenticatedRequest, res: Response): 
     .select({ _id: 0, hospitalId: 0, createdAt: 0, updatedAt: 0 })
     .lean();
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.json({ resource: updatedDoc, state });
 }
 
@@ -108,7 +108,7 @@ export async function deleteResource(req: AuthenticatedRequest, res: Response): 
     `Deleted resource from ${deleted.location}`,
   );
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.json({ deleted: true, id: req.params.id, state });
 }
 

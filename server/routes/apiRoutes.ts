@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { listHospitals, login } from '../controllers/authController.ts';
+import { listHospitals, login, logout, register } from '../controllers/authController.ts';
 import {
   getHealth,
   getHospitalState,
@@ -41,6 +41,13 @@ import { aiOptimizeQueue, aiTriage } from '../controllers/aiController.ts';
 import { requireAuth, requireRole } from '../middleware/auth.ts';
 import { requireDatabase } from '../middleware/dbReady.ts';
 import { asyncHandler, notFoundApiHandler } from '../middleware/errorHandler.ts';
+import { createRateLimiter } from '../middleware/rateLimit.ts';
+
+const authRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxAttempts: 20,
+  message: 'Too many authentication attempts. Please wait a few minutes before trying again.',
+});
 
 export function createApiRouter(): Router {
   const router = Router();
@@ -51,16 +58,19 @@ export function createApiRouter(): Router {
   // All remaining API endpoints require a live MongoDB connection (no JSON fallback)
   router.use(requireDatabase);
 
-  // Public hospital directory & login endpoints
+  // Public hospital directory & rate-limited auth endpoints
   router.get('/hospitals', asyncHandler(listHospitals));
-  router.post('/auth/login', asyncHandler(login));
+  router.post('/auth/login', authRateLimiter, asyncHandler(login));
+  router.post('/auth/register', authRateLimiter, asyncHandler(register));
 
-  // All operational endpoints below require a valid authenticated session token
-  router.use(requireAuth);
+  // All operational endpoints below require a valid, non-revoked JWT session token
+  router.use(asyncHandler(requireAuth));
+
+  router.post('/auth/logout', asyncHandler(logout));
 
   // Full hospital state, audit log & waitlist promotion history
   router.get('/state', asyncHandler(getHospitalState));
-  router.get('/audit-logs', asyncHandler(listAuditLogs));
+  router.get('/audit-logs', requireRole('ADMIN'), asyncHandler(listAuditLogs));
   router.get('/promotions', asyncHandler(listPromotions));
 
   // Patient & Queue endpoints

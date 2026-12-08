@@ -235,6 +235,7 @@ export interface AuthSession {
   hospitalId: string;
   hospitalName: string;
   role: UserRole;
+  email?: string;
   displayName: string;
   subtitle: string;
   doctorId?: string;

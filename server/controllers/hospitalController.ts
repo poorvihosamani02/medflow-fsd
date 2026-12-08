@@ -8,7 +8,7 @@ import {
   PromotionEventModel,
 } from '../models/index.ts';
 import { getDatabaseStatus } from '../config/db.ts';
-import { getRequestActor, type AuthenticatedRequest } from '../middleware/auth.ts';
+import { getRequestActor, getStateScopeFromRequest, type AuthenticatedRequest } from '../middleware/auth.ts';
 import {
   appendAuditEntry,
   getPublicHospitalState,
@@ -34,7 +34,7 @@ export async function getHealth(_req: AuthenticatedRequest, res: Response): Prom
 
 export async function getHospitalState(req: AuthenticatedRequest, res: Response): Promise<void> {
   const { hospitalId } = getRequestActor(req);
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   if (!state) {
     res.status(404).json({ error: 'Hospital tenant not found.' });
     return;
@@ -118,7 +118,7 @@ export async function loadSampleBatch(req: AuthenticatedRequest, res: Response):
     `Added mixed outpatient & inpatient cases (${waitlistedCount} routed to priority waitlist).`,
   );
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.json({ added, waitlisted: waitlistedCount, state });
 }
 

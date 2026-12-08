@@ -94,7 +94,8 @@ export async function fetchHospitals(): Promise<LoginHospitalSummary[]> {
 
 export async function loginTerminal(payload: {
   hospitalId: string;
-  passcode: string;
+  email: string;
+  password: string;
   role: UserRole;
   doctorId?: string;
   doctorName?: string;
@@ -106,6 +107,30 @@ export async function loginTerminal(payload: {
     body: JSON.stringify(payload),
   });
   return res.session;
+}
+
+export async function registerTerminal(payload: {
+  hospitalId: string;
+  email: string;
+  password: string;
+  role: UserRole;
+  fullName: string;
+  doctorRoleType?: DoctorRoleType;
+  departmentCode?: string;
+}): Promise<AuthSession> {
+  const res = await request<{ session: AuthSession }>('/api/auth/register', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  return res.session;
+}
+
+export async function logoutTerminal(session: AuthSession): Promise<void> {
+  await request<{ ok: boolean }>(
+    '/api/auth/logout',
+    { method: 'POST' },
+    session,
+  );
 }
 
 export async function fetchHospitalState(session: AuthSession): Promise<PublicHospitalState> {

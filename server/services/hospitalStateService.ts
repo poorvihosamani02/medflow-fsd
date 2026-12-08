@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import bcrypt from 'bcryptjs';
 import {
   AuditLogModel,
   DepartmentModel,
@@ -8,10 +7,13 @@ import {
   PatientModel,
   PromotionEventModel,
   ResourceModel,
+  UserModel,
 } from '../models/index.ts';
 import {
   promoteHighestPriorityWaitlisted,
 } from '../../src/utils/queueLogic.ts';
+import { createSeedTenants } from '../../src/data/seedData.ts';
+import { hashPasswordSafe, seedUsersForTenantInDb } from './userSeedService.ts';
 
 export function extractSeatLabel(patient: PatientRecord): string | undefined {
   if (patient.seatLabel) return patient.seatLabel;
@@ -20,7 +22,6 @@ export function extractSeatLabel(patient: PatientRecord): string | undefined {
   }
   return patient.outpatientDetails?.examRoom;
 }
-import { createSeedTenants } from '../../src/data/seedData.ts';
 import type {
   AiQueueAnalysis,
   AuditEntry,
@@ -66,20 +67,45 @@ export function normalizeHospitalId(raw: string | undefined | null): string {
   return (raw ?? 'HOSP-701').trim().toUpperCase();
 }
 
+export interface StateAccessScope {
+  role: UserRole;
+  departmentCode?: string;
+  doctorId?: string;
+}
+
 export async function getPublicHospitalState(
   hospitalIdRaw: string | undefined | null,
+  scope?: StateAccessScope,
 ): Promise<PublicHospitalState | null> {
   const hospitalId = normalizeHospitalId(hospitalIdRaw);
   const hospital = await HospitalModel.findOne({ id: hospitalId }).lean();
   if (!hospital) return null;
 
+  const patientFilter: Record<string, unknown> = { hospitalId };
+  if (scope?.role === 'PHYSICIAN') {
+    const orClauses: Array<Record<string, unknown>> = [];
+    if (scope.departmentCode) {
+      orClauses.push({ departmentCode: scope.departmentCode.toUpperCase() });
+    }
+    if (scope.doctorId) {
+      orClauses.push({ assignedDoctorId: scope.doctorId });
+    }
+    if (orClauses.length > 0) {
+      patientFilter.$or = orClauses;
+    }
+  }
+
+  const includeAudit = !scope || scope.role === 'ADMIN';
+
   const [departments, doctors, patients, resources, auditLog, recentPromotions] =
     await Promise.all([
       DepartmentModel.find({ hospitalId }).lean(),
       DoctorModel.find({ hospitalId }).lean(),
-      PatientModel.find({ hospitalId }).sort({ createdAt: -1 }).lean(),
+      PatientModel.find(patientFilter).sort({ createdAt: -1 }).lean(),
       ResourceModel.find({ hospitalId }).lean(),
-      AuditLogModel.find({ hospitalId }).sort({ timestamp: -1 }).limit(120).lean(),
+      includeAudit
+        ? AuditLogModel.find({ hospitalId }).sort({ timestamp: -1 }).limit(120).lean()
+        : Promise.resolve([]),
       PromotionEventModel.find({ hospitalId }).sort({ promotedAt: -1 }).limit(10).lean(),
     ]);
 
@@ -273,8 +299,8 @@ export async function resetTenantToSeedInDb(hospitalIdRaw: string): Promise<Publ
   if (!seed) return null;
 
   const [staffPasscodeHash, adminPasscodeHash] = await Promise.all([
-    bcrypt.hash(seed.staffPasscode, 10),
-    bcrypt.hash(seed.adminPasscode, 10),
+    hashPasswordSafe(seed.staffPasscode),
+    hashPasswordSafe(seed.adminPasscode),
   ]);
 
   await HospitalModel.findOneAndUpdate(
@@ -321,6 +347,9 @@ export async function resetTenantToSeedInDb(hospitalIdRaw: string): Promise<Publ
       ? PromotionEventModel.insertMany(seed.recentPromotions.map((p) => ({ hospitalId, ...p })))
       : Promise.resolve(),
   ]);
+
+  await UserModel.deleteMany({ hospitalId });
+  await seedUsersForTenantInDb(seed, true);
 
   return getPublicHospitalState(hospitalId);
 }

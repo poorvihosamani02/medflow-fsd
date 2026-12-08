@@ -1,6 +1,6 @@
 import type { Response } from 'express';
 import { DepartmentModel } from '../models/index.ts';
-import { getRequestActor, type AuthenticatedRequest } from '../middleware/auth.ts';
+import { getRequestActor, getStateScopeFromRequest, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { appendAuditEntry, getPublicHospitalState } from '../services/hospitalStateService.ts';
 import type { Department } from '../../src/types/medflow.ts';
 
@@ -59,7 +59,7 @@ export async function createDepartment(req: AuthenticatedRequest, res: Response)
     `OPD quota: ${opdQuota} · IPD quota: ${ipdQuota}`,
   );
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.status(201).json({ department: dept, state });
 }
 
@@ -108,7 +108,7 @@ export async function updateDepartment(req: AuthenticatedRequest, res: Response)
     `OPD consultation limit: ${dept.opdQuota} · IPD admission limit: ${dept.ipdQuota}`,
   );
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.json({ department: dept, state });
 }
 
@@ -133,7 +133,7 @@ export async function deleteDepartment(req: AuthenticatedRequest, res: Response)
     'Removed department configuration.',
   );
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.json({ deleted: true, code, state });
 }
 

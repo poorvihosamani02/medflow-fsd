@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { Response } from 'express';
 import { DoctorModel } from '../models/index.ts';
-import { getRequestActor, type AuthenticatedRequest } from '../middleware/auth.ts';
+import { getRequestActor, getStateScopeFromRequest, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { appendAuditEntry, getPublicHospitalState } from '../services/hospitalStateService.ts';
 import {
   computeDoctorTotalYears,
@@ -113,7 +113,7 @@ export async function createDoctor(req: AuthenticatedRequest, res: Response): Pr
     `${getDoctorRoleLabel(doctor.roleType)} · ${doctor.departmentCode} · ${doctor.qualifications.length} qualifications`,
   );
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.status(201).json({ doctor, state });
 }
 
@@ -180,7 +180,7 @@ export async function updateDoctor(req: AuthenticatedRequest, res: Response): Pr
     `${getDoctorRoleLabel(updated.roleType)} · ${updated.qualifications.length} credentials, ${updated.experienceHistory.length} roles.`,
   );
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.json({ doctor: updated, state });
 }
 
@@ -204,7 +204,7 @@ export async function deleteDoctor(req: AuthenticatedRequest, res: Response): Pr
     `Removed from ${existing.departmentCode} roster.`,
   );
 
-  const state = await getPublicHospitalState(hospitalId);
+  const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
   res.json({ deleted: true, id: existing.id, state });
 }
 

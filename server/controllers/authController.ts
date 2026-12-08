@@ -1,22 +1,38 @@
 import crypto from 'node:crypto';
 import type { Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
-import { DepartmentModel, DoctorModel, HospitalModel } from '../models/index.ts';
+import {
+  DepartmentModel,
+  DoctorModel,
+  HospitalModel,
+  RevokedTokenModel,
+  UserModel,
+} from '../models/index.ts';
 import { appendAuditEntry, normalizeHospitalId } from '../services/hospitalStateService.ts';
-import { signAuthToken } from '../middleware/auth.ts';
+import { signAuthToken, type AuthenticatedRequest } from '../middleware/auth.ts';
+import { hashPasswordSafe } from '../services/userSeedService.ts';
 import { getDoctorRoleLabel } from '../../src/utils/queueLogic.ts';
+import {
+  normalizeEmail,
+  validateEmail,
+  validateLoginPassword,
+  validateRegistrationPassword,
+} from '../../src/utils/authValidation.ts';
 import type { DoctorProfile, DoctorRoleType, UserRole } from '../../src/types/medflow.ts';
+
+// Precomputed valid bcrypt hash used for constant-time comparison when user email is absent
+const DUMMY_BCRYPT_HASH = '$2a$10$CwTycUXWue0Thq9StjUM0uJ8l1P7K4p8D5T1s6M9zQ3r5k2L8vW9S';
 
 function normalizeDoctorRole(raw: unknown): DoctorRoleType {
   return String(raw ?? '').toUpperCase() === 'WORKING' ? 'WORKING' : 'CONSULTING';
 }
 
-function normalizeNameForMatch(raw: string): string {
-  return raw
-    .trim()
-    .replace(/^dr\.?\s+/i, '')
-    .replace(/\s+/g, ' ')
-    .toLowerCase();
+function parseUserRole(raw: unknown): UserRole | null {
+  const up = String(raw ?? '').toUpperCase();
+  if (up === 'RECEPTIONIST' || up === 'PHYSICIAN' || up === 'ADMIN') {
+    return up;
+  }
+  return null;
 }
 
 export async function listHospitals(_req: Request, res: Response): Promise<void> {
@@ -56,120 +72,196 @@ export async function listHospitals(_req: Request, res: Response): Promise<void>
 }
 
 export async function login(req: Request, res: Response): Promise<void> {
-  const { hospitalId: rawHospitalId, passcode, role, doctorId, doctorName, doctorRoleType, departmentCode } =
-    req.body ?? {};
+  const body = req.body ?? {};
+  const rawEmail = body.email;
+  const rawPassword = body.password ?? body.passcode;
+  const rawHospitalId = body.hospitalId;
+  const parsedRole = parseUserRole(body.role);
+
+  const fieldErrors: Record<string, string> = {};
+  const emailErr = validateEmail(rawEmail);
+  if (emailErr) fieldErrors.email = emailErr;
+
+  const passwordErr = validateLoginPassword(rawPassword);
+  if (passwordErr) fieldErrors.password = passwordErr;
+
+  if (!rawHospitalId || typeof rawHospitalId !== 'string' || !rawHospitalId.trim()) {
+    fieldErrors.hospitalId = 'Hospital ID is required.';
+  }
+
+  if (!parsedRole) {
+    fieldErrors.role = 'Valid terminal role is required.';
+  }
+
+  if (Object.keys(fieldErrors).length > 0) {
+    const firstError =
+      fieldErrors.email ??
+      fieldErrors.password ??
+      fieldErrors.hospitalId ??
+      fieldErrors.role ??
+      'Please check the required login fields.';
+    res.status(400).json({ error: firstError, errors: fieldErrors });
+    return;
+  }
+
+  const normalizedEmail = normalizeEmail(rawEmail);
+  const suppliedPassword = String(rawPassword);
   const hospitalId = normalizeHospitalId(rawHospitalId);
 
-  const hospital = await HospitalModel.findOne({ id: hospitalId })
-    .select('+staffPasscodeHash +adminPasscodeHash')
+  const user = await UserModel.findOne({ email: normalizedEmail })
+    .select('+passwordHash')
     .lean();
 
+  // Always run bcrypt.compare so response timing cannot reveal whether an email exists
+  const passwordMatches = await bcrypt.compare(
+    suppliedPassword,
+    user?.passwordHash ?? DUMMY_BCRYPT_HASH,
+  );
+
+  if (
+    !user ||
+    !user.isActive ||
+    !passwordMatches ||
+    user.hospitalId.toUpperCase() !== hospitalId ||
+    user.role !== parsedRole
+  ) {
+    res.status(401).json({ error: 'Invalid email or password.' });
+    return;
+  }
+
+  const hospital = await HospitalModel.findOne({ id: hospitalId }).lean();
   if (!hospital) {
-    res.status(404).json({ error: `Hospital ID "${rawHospitalId || ''}" was not found.` });
+    res.status(401).json({ error: 'Invalid email or password.' });
     return;
   }
 
-  const normalizedRole = String(role ?? '').toUpperCase() as UserRole;
-  const supplied = String(passcode ?? '').trim();
+  let departmentCode = user.departmentCode?.toUpperCase();
+  let doctorRoleType = user.doctorRoleType as DoctorRoleType | undefined;
+  let displayName = user.displayName;
+  let subtitle = user.subtitle;
 
-  if (normalizedRole === 'ADMIN') {
-    const validAdmin = await bcrypt.compare(supplied, hospital.adminPasscodeHash);
-    if (!validAdmin) {
-      res.status(401).json({ error: 'Invalid administrator passcode for this hospital.' });
-      return;
-    }
-
-    const displayName = 'Dr. Arthur Vance';
-    const token = signAuthToken({
-      hospitalId: hospital.id,
-      role: 'ADMIN',
-      displayName,
-    });
-
-    res.json({
-      session: {
-        hospitalId: hospital.id,
-        hospitalName: hospital.name,
-        role: 'ADMIN',
-        displayName,
-        subtitle: 'Chief Hospital Administrator',
-        token,
-      },
-    });
-    return;
-  }
-
-  const validStaff = await bcrypt.compare(supplied, hospital.staffPasscodeHash);
-  if (!validStaff) {
-    res.status(401).json({ error: 'Invalid shared staff passcode for this hospital.' });
-    return;
-  }
-
-  if (normalizedRole === 'PHYSICIAN') {
-    const typedName = String(doctorName ?? '').trim();
-    const requestedTrack = doctorRoleType ? normalizeDoctorRole(doctorRoleType) : undefined;
-    const requestedDept = String(departmentCode ?? '').trim().toUpperCase();
-
-    const [doctors, departments] = await Promise.all([
-      DoctorModel.find({ hospitalId: hospital.id }).lean(),
-      DepartmentModel.find({ hospitalId: hospital.id }).lean(),
-    ]);
-
-    let doctor: DoctorProfile | undefined;
-
-    if (typedName) {
-      const needle = normalizeNameForMatch(typedName);
-      doctor = doctors.find(
-        (d) =>
-          normalizeNameForMatch(d.name) === needle ||
-          d.name.trim().toLowerCase() === typedName.toLowerCase(),
-      ) as unknown as DoctorProfile | undefined;
-    } else if (doctorId) {
-      doctor = doctors.find((d) => d.id === doctorId) as unknown as DoctorProfile | undefined;
-    } else {
-      res.status(400).json({ error: 'Please enter your name and choose Consulting or Working Doctor.' });
-      return;
-    }
-
+  if (user.role === 'PHYSICIAN' && user.doctorId) {
+    const doctor = await DoctorModel.findOne({ hospitalId, id: user.doctorId }).lean();
     if (doctor) {
-      const activeRoleType = requestedTrack ?? doctor.roleType;
-      const activeDept =
-        requestedDept && departments.some((d) => d.code === requestedDept)
-          ? requestedDept
-          : doctor.departmentCode;
-      const displayName = `${doctor.name}, ${doctor.credentials}`;
-      const token = signAuthToken({
-        hospitalId: hospital.id,
-        role: 'PHYSICIAN',
-        displayName,
-        doctorId: doctor.id,
-      });
-
-      res.json({
-        session: {
-          hospitalId: hospital.id,
-          hospitalName: hospital.name,
-          role: 'PHYSICIAN',
-          displayName,
-          subtitle: `${getDoctorRoleLabel(activeRoleType)} · ${activeDept}`,
-          doctorId: doctor.id,
-          doctorRoleType: activeRoleType,
-          departmentCode: activeDept,
-          token,
-        },
-      });
-      return;
+      departmentCode = doctor.departmentCode.toUpperCase();
+      doctorRoleType = doctor.roleType as DoctorRoleType;
+      displayName = `${doctor.name}, ${doctor.credentials}`;
+      subtitle = `${getDoctorRoleLabel(doctorRoleType)} · ${departmentCode}`;
     }
+  }
 
-    // Register newly signed-in physician cleanly in MongoDB roster so their session persists across reloads
-    const chosenTrack: DoctorRoleType = requestedTrack ?? 'CONSULTING';
+  const token = signAuthToken({
+    sub: user.id,
+    email: user.email,
+    hospitalId: hospital.id,
+    role: user.role as UserRole,
+    displayName,
+    ...(user.doctorId ? { doctorId: user.doctorId } : {}),
+    ...(doctorRoleType ? { doctorRoleType } : {}),
+    ...(departmentCode ? { departmentCode } : {}),
+  });
+
+  res.json({
+    session: {
+      hospitalId: hospital.id,
+      hospitalName: hospital.name,
+      role: user.role,
+      email: user.email,
+      displayName,
+      subtitle,
+      ...(user.doctorId ? { doctorId: user.doctorId } : {}),
+      ...(doctorRoleType ? { doctorRoleType } : {}),
+      ...(departmentCode ? { departmentCode } : {}),
+      token,
+    },
+  });
+}
+
+export async function register(req: Request, res: Response): Promise<void> {
+  const body = req.body ?? {};
+  const rawEmail = body.email;
+  const rawPassword = body.password ?? body.passcode;
+  const rawHospitalId = body.hospitalId;
+  const parsedRole = parseUserRole(body.role);
+  const rawName = String(body.fullName ?? body.doctorName ?? body.displayName ?? '').trim();
+
+  const fieldErrors: Record<string, string> = {};
+  const emailErr = validateEmail(rawEmail);
+  if (emailErr) fieldErrors.email = emailErr;
+
+  const passwordErr = validateRegistrationPassword(rawPassword);
+  if (passwordErr) fieldErrors.password = passwordErr;
+
+  if (!rawHospitalId || typeof rawHospitalId !== 'string' || !rawHospitalId.trim()) {
+    fieldErrors.hospitalId = 'Hospital ID is required.';
+  }
+
+  if (!parsedRole) {
+    fieldErrors.role = 'Valid terminal role is required.';
+  }
+
+  if (rawName.length < 2) {
+    fieldErrors.fullName = 'Full name must be at least 2 characters.';
+  }
+
+  if (Object.keys(fieldErrors).length > 0 || !parsedRole) {
+    const firstError =
+      fieldErrors.email ??
+      fieldErrors.password ??
+      fieldErrors.fullName ??
+      fieldErrors.hospitalId ??
+      fieldErrors.role ??
+      'Please fix the highlighted registration fields.';
+    res.status(400).json({ error: firstError, errors: fieldErrors });
+    return;
+  }
+
+  const verifiedRole: UserRole = parsedRole;
+  const normalizedEmail = normalizeEmail(rawEmail);
+  const hospitalId = normalizeHospitalId(rawHospitalId);
+
+  const [hospital, existingUser] = await Promise.all([
+    HospitalModel.findOne({ id: hospitalId }).lean(),
+    UserModel.findOne({ email: normalizedEmail }).lean(),
+  ]);
+
+  if (!hospital) {
+    res.status(404).json({
+      error: `Hospital ID "${hospitalId}" was not found.`,
+      errors: { hospitalId: `Hospital ID "${hospitalId}" was not found.` },
+    });
+    return;
+  }
+
+  if (existingUser) {
+    res.status(409).json({
+      error: 'An account with this email already exists.',
+      errors: { email: 'An account with this email already exists.' },
+    });
+    return;
+  }
+
+  const passwordHash = await hashPasswordSafe(String(rawPassword));
+  const userId = `usr-${crypto.randomBytes(4).toString('hex')}`;
+
+  let displayName = rawName;
+  let subtitle =
+    verifiedRole === 'ADMIN' ? 'Hospital Administrator' : 'Dual-Queue Intake Desk';
+  let doctorId: string | undefined;
+  let doctorRoleType: DoctorRoleType | undefined;
+  let departmentCode: string | undefined;
+
+  if (verifiedRole === 'PHYSICIAN') {
+    const departments = await DepartmentModel.find({ hospitalId }).lean();
+    const requestedDept = String(body.departmentCode ?? '').trim().toUpperCase();
     const validDept = departments.find((d) => d.code === requestedDept) ?? departments[0];
     if (!validDept) {
       res.status(400).json({ error: 'No departments configured for this hospital.' });
       return;
     }
 
-    const formattedName = /^dr\.?\s/i.test(typedName) ? typedName : `Dr. ${typedName}`;
+    const chosenTrack = normalizeDoctorRole(body.doctorRoleType);
+    const formattedName = /^dr\.?\s/i.test(rawName) ? rawName : `Dr. ${rawName}`;
     const createdDoctor: DoctorProfile = {
       id: `doc-${crypto.randomBytes(4).toString('hex')}`,
       name: formattedName,
@@ -187,10 +279,12 @@ export async function login(req: Request, res: Response): Promise<void> {
       publicationsCount: 4,
       bio:
         chosenTrack === 'WORKING'
-          ? `Signed in as an on-duty Working Doctor managing inpatient admissions, operations, and ward care for ${validDept.name}.`
-          : `Signed in as an on-duty Consulting Doctor managing outpatient clinic consultations and diagnostic reviews for ${validDept.name}.`,
-      consultationHours: chosenTrack === 'CONSULTING' ? 'Mon–Fri · 08:30–16:30' : 'Post-op follow-up rounds',
-      surgicalDays: chosenTrack === 'WORKING' ? 'Mon–Fri · Inpatient & OR Schedule' : 'Outpatient clinic track',
+          ? `Registered as an on-duty Working Doctor managing inpatient admissions, operations, and ward care for ${validDept.name}.`
+          : `Registered as an on-duty Consulting Doctor managing outpatient clinic consultations and diagnostic reviews for ${validDept.name}.`,
+      consultationHours:
+        chosenTrack === 'CONSULTING' ? 'Mon–Fri · 08:30–16:30' : 'Post-op follow-up rounds',
+      surgicalDays:
+        chosenTrack === 'WORKING' ? 'Mon–Fri · Inpatient & OR Schedule' : 'Outpatient clinic track',
       officeRoom: `${validDept.floor}`,
       languages: ['English'],
       boardCertifications: [`Board Eligible — ${validDept.name}`],
@@ -228,55 +322,78 @@ export async function login(req: Request, res: Response): Promise<void> {
       ...createdDoctor,
     });
 
-    await appendAuditEntry(
-      hospital.id,
-      createdDoctor.name,
-      'PHYSICIAN',
-      'Physician Signed In (New Profile)',
-      `${createdDoctor.name} (${validDept.code})`,
-      `Track: ${getDoctorRoleLabel(chosenTrack)}`,
-    );
-
-    const displayName = `${createdDoctor.name}, ${createdDoctor.credentials}`;
-    const token = signAuthToken({
-      hospitalId: hospital.id,
-      role: 'PHYSICIAN',
-      displayName,
-      doctorId: createdDoctor.id,
-    });
-
-    res.json({
-      session: {
-        hospitalId: hospital.id,
-        hospitalName: hospital.name,
-        role: 'PHYSICIAN',
-        displayName,
-        subtitle: `${getDoctorRoleLabel(chosenTrack)} · ${validDept.code}`,
-        doctorId: createdDoctor.id,
-        doctorRoleType: chosenTrack,
-        departmentCode: validDept.code,
-        token,
-      },
-    });
-    return;
+    doctorId = createdDoctor.id;
+    doctorRoleType = chosenTrack;
+    departmentCode = validDept.code;
+    displayName = `${createdDoctor.name}, ${createdDoctor.credentials}`;
+    subtitle = `${getDoctorRoleLabel(chosenTrack)} · ${validDept.code}`;
   }
 
-  const displayName = 'Main Desk Reception';
-  const token = signAuthToken({
+  await UserModel.create({
+    id: userId,
+    email: normalizedEmail,
+    passwordHash,
+    role: verifiedRole,
     hospitalId: hospital.id,
-    role: 'RECEPTIONIST',
     displayName,
+    subtitle,
+    ...(departmentCode ? { departmentCode } : {}),
+    ...(doctorId ? { doctorId } : {}),
+    ...(doctorRoleType ? { doctorRoleType } : {}),
+    isActive: true,
   });
 
-  res.json({
+  await appendAuditEntry(
+    hospital.id,
+    displayName,
+    verifiedRole,
+    'Registered Staff Account',
+    `${displayName} (${verifiedRole})`,
+    departmentCode ? `Department: ${departmentCode}` : `Facility: ${hospital.id}`,
+  );
+
+  const token = signAuthToken({
+    sub: userId,
+    email: normalizedEmail,
+    hospitalId: hospital.id,
+    role: verifiedRole,
+    displayName,
+    ...(doctorId ? { doctorId } : {}),
+    ...(doctorRoleType ? { doctorRoleType } : {}),
+    ...(departmentCode ? { departmentCode } : {}),
+  });
+
+  res.status(201).json({
     session: {
       hospitalId: hospital.id,
       hospitalName: hospital.name,
-      role: 'RECEPTIONIST',
+      role: verifiedRole,
+      email: normalizedEmail,
       displayName,
-      subtitle: 'Dual-Queue Intake Desk',
+      subtitle,
+      ...(doctorId ? { doctorId } : {}),
+      ...(doctorRoleType ? { doctorRoleType } : {}),
+      ...(departmentCode ? { departmentCode } : {}),
       token,
     },
   });
 }
 
+export async function logout(req: AuthenticatedRequest, res: Response): Promise<void> {
+  if (!req.auth) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return;
+  }
+
+  const expiresAt = req.auth.exp
+    ? new Date(req.auth.exp * 1000)
+    : new Date(Date.now() + 12 * 60 * 60 * 1000);
+
+  await RevokedTokenModel.updateOne(
+    { jti: req.auth.jti },
+    { $set: { jti: req.auth.jti, expiresAt } },
+    { upsert: true },
+  );
+
+  res.json({ ok: true, message: 'Signed out successfully.' });
+}

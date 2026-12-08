@@ -1,6 +1,6 @@
 import type { Response } from 'express';
 import { DepartmentModel, HospitalModel, PatientModel } from '../models/index.ts';
-import { getRequestActor, type AuthenticatedRequest } from '../middleware/auth.ts';
+import { getRequestActor, getStateScopeFromRequest, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { appendAuditEntry, getPublicHospitalState } from '../services/hospitalStateService.ts';
 import {
   GeminiServiceError,
@@ -74,9 +74,26 @@ export async function aiOptimizeQueue(req: AuthenticatedRequest, res: Response):
   const departments = departmentsRaw as unknown as Department[];
   const activePatients = patientsRaw as unknown as PatientRecord[];
 
-  const departmentCode = req.body?.departmentCode
+  const requestedDept = req.body?.departmentCode
     ? String(req.body.departmentCode).toUpperCase()
     : 'ALL';
+
+  if (
+    req.auth?.role === 'PHYSICIAN' &&
+    requestedDept !== 'ALL' &&
+    req.auth.departmentCode &&
+    requestedDept !== req.auth.departmentCode
+  ) {
+    res.status(403).json({
+      error: `Access denied: you are only authorized to optimize ${req.auth.departmentCode}.`,
+    });
+    return;
+  }
+
+  const departmentCode =
+    req.auth?.role === 'PHYSICIAN' && req.auth.departmentCode
+      ? req.auth.departmentCode
+      : requestedDept;
   const queueType =
     req.body?.queueType === 'OUTPATIENT' || req.body?.queueType === 'INPATIENT'
       ? (req.body.queueType as QueueType)
@@ -144,7 +161,7 @@ export async function aiOptimizeQueue(req: AuthenticatedRequest, res: Response):
       }`,
     );
 
-    const state = await getPublicHospitalState(hospitalId);
+    const state = await getPublicHospitalState(hospitalId, getStateScopeFromRequest(req));
     res.json({ analysis, rankingsCount: rankings.length, state });
   } catch (err) {
     const status = err instanceof GeminiServiceError ? err.status : 502;
