@@ -1,0 +1,6 @@
+{
+  "name": "MedFlow",
+  "description": "Multi-hospital clinical operations platform with separate outpatient consultation and inpatient surgical queues plus complete physician credential histories.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
